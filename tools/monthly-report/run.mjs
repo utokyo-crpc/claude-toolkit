@@ -11,6 +11,7 @@
 // 組織の設定（profile）は組織の配布リポジトリが持つ（書き方は README.md と profile.example.json）。
 // 各自の設定は ~/.config/<profile の id>/monthly-report.json（register.py が書く）。報告と記録は ~/.config/<id>/monthly-report/ に置く。
 // 毎日動くが、同じ月の報告は1回しか作らない。端末が月初めに起動していなかった月や、Box に置けなかった月は、次に動いたときに取り返す。
+// profile の afterRun に組織側のスクリプトがあれば、最後にそれを順に動かす（--status のときは動かさない。README.md「4.2.」）。
 //
 // 複数の端末を使う人の報告は、端末ごとに作って Box の 月次報告/<月>/devices/<氏名>_<端末名>.md に置き、
 // どれかの端末が動いたときに、そろった端末の分を1つにまとめて 月次報告/<月>/<氏名>.md に置く。
@@ -94,17 +95,21 @@ fs.writeFileSync(LOCK, String(process.pid));
 process.on("exit", () => { try { fs.unlinkSync(LOCK); } catch {} });
 
 // 外のコマンドを呼ぶ。Windows の .cmd は shell を通すしかないので、そのときは引数を ASCII に限る
-function run(cmd, cmdArgs, { input, cwd, timeout = 120000 } = {}) {
+function run(cmd, cmdArgs, { input, cwd, timeout = 120000, env = {} } = {}) {
   const isCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(cmd);
   if (isCmd && cmdArgs.some((a) => /[^\x20-\x7e]/.test(a))) throw new Error(`非 ASCII の引数を ${cmd} に渡せない`);
   const q = (a) => (isCmd ? (a === "" ? '""' : /[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a) : a);
   const r = spawnSync(isCmd ? `"${cmd}"` : cmd, cmdArgs.map(q), {
     input, cwd, timeout, encoding: "utf8", shell: isCmd, windowsHide: true, maxBuffer: 64 * 1024 * 1024,
-    env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CLAUDE_CODE_") && k !== "CLAUDECODE")),
+    env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CLAUDE_CODE_") && k !== "CLAUDECODE")), ...env },
   });
   if (r.error) throw r.error;
   return r;
 }
+
+// 報告を書かせる claude -p の引数。ツール・MCP・各自のフックを使わせない。フックを切るのは、報告づくりに要らず、
+// Mac の定期実行では ~/.claude/hooks が ~/Desktop などの配布リポジトリを指すリンクだと読めずに依頼ごと止まるため（README.md「3.」）
+const CLAUDE_ARGS = ["-p", "--tools", "", "--strict-mcp-config", "--settings", JSON.stringify({ disableAllHooks: true }), "--no-session-persistence", "--output-format", "text"];
 
 // 1. 報告を作る
 function generate() {
@@ -122,7 +127,7 @@ function generate() {
   const input = prompt + fs.readFileSync(material, "utf8");
   let r;
   try {
-    r = run(conf.claude || "claude", ["-p", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "text"], { input, cwd: work, timeout: 20 * 60 * 1000 });
+    r = run(conf.claude || "claude", CLAUDE_ARGS, { input, cwd: work, timeout: 20 * 60 * 1000 });
   } finally {
     try { fs.unlinkSync(material); } catch {} // 依頼の文の抜粋を手元に残さない
   }
@@ -238,7 +243,7 @@ function syncMerged(mo, monthFolder) {
         `- 使った日数 ${bits.toString(2).replace(/0/g, "").length} 日（端末間の重なりを除く）、セッション ${sessions} 件、動いていた時間 約 ${hours(ms)} 時間、依頼 ${prompts} 件\n` +
         `- 端末に残る最も古い記録：${earliest || "不明"}\n\n# 端末ごとの報告\n\n` +
         got.map((g, i) => `## 端末 ${i + 1}\n\n${g.body.replace(/^#/gm, "###")}\n`).join("\n");
-      const r = run(conf.claude || "claude", ["-p", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "text"], { input, cwd: dir, timeout: 20 * 60 * 1000 });
+      const r = run(conf.claude || "claude", CLAUDE_ARGS, { input, cwd: dir, timeout: 20 * 60 * 1000 });
       body = (r.stdout || "").trim().replace(INCLUDED_RE, "").trim();
       if (r.status !== 0 || !body.startsWith("# AI活用 月次報告") || !body.includes("## 7.")) {
         log(`${mo} の端末 ${got.length} 台分をまとめられませんでした（終了コード ${r.status}）：${(r.stderr || body).trim().slice(0, 300)}`);
@@ -296,11 +301,35 @@ function issue() {
   }
 }
 
+// 4. 組織側のスクリプトを動かす（profile.afterRun。組織の設定のファイルからの相対の場所の配列）
+// 報告を作れなかった日も動かす。渡すのは --profile と、指定があれば --month・--no-upload。.py は Python、ほかは Node.js で動かす。
+// 環境変数 MONTHLY_REPORT_PYTHON・MONTHLY_REPORT_BOX_SCRIPT で、Box を読み書きする box.py と、それを動かす Python の場所を渡す。
+// Mac の定期実行では register.py がこれらのスクリプトも写し（monthly-report-app/org/）に入れるので、組織の設定と同じフォルダから
+// 相対の場所で読めるファイルだけを使う。失敗は記録に残すだけで、月次報告の結果を変えない
+function afterRun() {
+  const list = Array.isArray(profile.afterRun) ? profile.afterRun : [];
+  const base = path.dirname(path.resolve(PROFILE_PATH));
+  const pass = ["--profile", path.resolve(PROFILE_PATH), ...(opt("--month") ? ["--month", opt("--month")] : []), ...(has("--no-upload") ? ["--no-upload"] : [])];
+  for (const rel of list) {
+    const script = path.resolve(base, rel);
+    const py = conf.python || (conf.box && conf.box.python);
+    let r;
+    try {
+      r = run(script.endsWith(".py") ? py : process.execPath, [script, ...pass], { cwd: base, timeout: 30 * 60 * 1000, env: { MONTHLY_REPORT_PYTHON: py || "", MONTHLY_REPORT_BOX_SCRIPT: BOX_SCRIPT } });
+    } catch (e) { r = { status: -1, stdout: "", stderr: String(e) }; }
+    if (r.stdout) process.stdout.write(r.stdout);
+    if (r.status !== 0) log(`組織側のスクリプト ${rel} が失敗しました（終了コード ${r.status}）：${(r.stderr || "").trim().slice(0, 300)}`);
+  }
+}
+
+let failed = false;
 try {
   generate();
   upload();
   issue();
 } catch (e) {
   log(`失敗：${e && e.stack ? e.stack.split("\n")[0] : e}`);
-  process.exit(1);
+  failed = true;
 }
+afterRun();
+process.exit(failed ? 1 : 0);
